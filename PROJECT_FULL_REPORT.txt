@@ -1,0 +1,1215 @@
+================================================================================
+  SUPPORTAI — AI-POWERED TECH SUPPORT PLATFORM
+  PROJECT FULL TECHNICAL REPORT
+  Capstone Presentation Package
+================================================================================
+
+  Prepared for: Senior-Level Technical Evaluation
+  Stack: Django REST Framework + React (Vite) + FAISS + fastembed + Groq LLM
+  Tests: 188 passing (pytest)
+  AI Features: RAG pipeline, LLM classification, agentic reply assistance
+
+================================================================================
+SECTION 1: PROJECT OVERVIEW
+================================================================================
+
+SupportAI is a production-grade customer support platform that combines a full
+ticket management system with an Agentic AI pipeline. The system serves three
+distinct user roles — Customer, Agent, Admin — each with a dedicated workflow
+and escalating permissions.
+
+The core AI innovation is not a single chatbot, but a multi-purpose AI pipeline
+that performs three distinct intelligent tasks:
+
+  (1) Auto-classification: Priority, category, and criticality of every ticket
+      are determined by an LLM at submission time.
+
+  (2) Public RAG chat: Customers receive knowledge-grounded answers from a
+      public chatbot without logging in.
+
+  (3) Agent reply suggestion: Agents receive AI-generated, context-aware reply
+      drafts combining KB retrieval with conversation history.
+
+All three share the same underlying infrastructure: fastembed embeddings,
+FAISS vector search, and Groq LLM inference.
+
+--------------------------------------------------------------------------------
+1.1 Problem Statement
+--------------------------------------------------------------------------------
+
+Traditional IT support systems face three structural problems:
+
+  (a) Repetitive queries: Agents spend the majority of time answering the same
+      questions (VPN setup, password resets, billing enquiries). This is
+      expensive and slow.
+
+  (b) Inconsistent triage: Without automated classification, priority and
+      category assignment is manual and error-prone. Critical issues can be
+      missed.
+
+  (c) Siloed knowledge: Organisations produce extensive documentation, but
+      agents rarely consult it during live support. Knowledge is wasted.
+
+SupportAI addresses all three: the AI classifies tickets automatically, the
+chatbot handles repetitive queries, and the RAG pipeline surfaces relevant
+documentation at the moment an agent needs it.
+
+--------------------------------------------------------------------------------
+1.2 Solution Summary
+--------------------------------------------------------------------------------
+
+  - Tickets are classified automatically using Groq LLM (llama-3.1-8b-instant)
+  - Public chatbot answers questions grounded strictly in uploaded KB documents
+  - Agents get one-click AI suggestions that combine KB context + message history
+  - RBAC enforced at every endpoint via DRF permission classes
+  - JWT auth with 15-min access tokens, 7-day refresh tokens, rotation + blacklist
+  - Full ticket state machine with forward-only enforcement (server + client)
+  - 188 automated tests: models, RBAC, security, enforcement, AI pipeline
+
+
+================================================================================
+SECTION 2: FULL SYSTEM ARCHITECTURE
+================================================================================
+
+--------------------------------------------------------------------------------
+2.1 Three-Tier Architecture
+--------------------------------------------------------------------------------
+
+  TIER 1: PRESENTATION (React + Vite, port 5173)
+  ├── LandingPage.jsx       — Public RAG chat widget
+  ├── LoginPage.jsx         — JWT login form
+  ├── RegisterPage.jsx      — Account registration
+  ├── Dashboard.jsx         — Ticket list with debounced search + filters
+  ├── TicketDetail.jsx      — Message thread + AI suggestion panel
+  ├── CreateTicket.jsx      — Ticket submission with AI classification preview
+  ├── KnowledgeBase.jsx     — KB management + RAG search tester
+  └── AdminPanel.jsx        — Analytics, user/agent management
+
+  TIER 2: APPLICATION (Django REST Framework, port 8000)
+  ├── api/views.py          — All API views (22 view classes)
+  ├── api/serializers.py    — DRF serializers + state machine validation
+  ├── api/permissions.py    — IsAgent, IsAdmin permission classes
+  ├── api/models.py         — User, Ticket, Message, KBDocument
+  ├── groq_client.py        — Groq LLM: classify, RAG response, reply suggest
+  └── rag_service.py        — FAISS index, fastembed embeddings, chunking
+
+  TIER 3: DATA
+  ├── db.sqlite3            — Relational: users, tickets, messages, KB metadata
+  ├── faiss_index/          — Binary: vector index + chunk metadata (pickle)
+  ├── media/kb_documents/   — Uploaded files: PDF, TXT, MD
+  └── Groq API (remote)     — LLM inference (llama-3.1-8b-instant)
+
+--------------------------------------------------------------------------------
+2.2 Data Flow — Public RAG Chat
+--------------------------------------------------------------------------------
+
+  USER INPUT → POST /api/chat/ { query }
+  │
+  ├─ Rate limit check: 20/min per IP (Django LocMemCache)
+  │
+  ├─ Greeting detection: {"hi","hello","hey","thanks","bye"}
+  │       └─ Immediate response — no KB lookup
+  │
+  ├─ Model readiness: rag_service.is_model_ready()
+  │       └─ HTTP 503 if embedding model still loading
+  │
+  ├─ RETRIEVAL: rag_service.search_knowledge_base(query, top_k=1)
+  │       ├─ embed_text(query) → fastembed → 384-dim float32 vector
+  │       ├─ FAISS IndexFlatL2.search(vector, k) → (distances, indices)
+  │       └─ score = 1 / (1 + L2_distance)  ← normalised relevance
+  │
+  ├─ Empty results: "Sorry, I can only answer from our KB"
+  │
+  ├─ LLM CALL: groq_client.generate_rag_response(query, context)
+  │       ├─ Model: llama-3.1-8b-instant
+  │       ├─ Temperature: 0.3 (factual, low creativity)
+  │       ├─ max_tokens: 600
+  │       └─ Prompt: answer ONLY from provided context
+  │
+  └─ HTTP 200 { answer, sources: N }
+
+--------------------------------------------------------------------------------
+2.3 Data Flow — Ticket Creation + Auto-Classification
+--------------------------------------------------------------------------------
+
+  CUSTOMER → POST /api/tickets/ { title, description, category? }
+  │
+  ├─ Role check: only customers can create tickets
+  │
+  ├─ Serializer validation: title required, max 255 chars
+  │
+  ├─ AI CLASSIFICATION: groq_client.classify_ticket(title, description)
+  │       ├─ Model: llama-3.1-8b-instant
+  │       ├─ Temperature: 0 (deterministic JSON output)
+  │       ├─ Returns: { priority, category, is_critical, confidence }
+  │       └─ Fallback: _fallback_classify() if Groq unavailable
+  │
+  ├─ AUTO-ASSIGNMENT: _auto_assign_agent()
+  │       ├─ Query active agents with unresolved ticket count annotation
+  │       ├─ Order by: unresolved_count ASC, date_joined ASC
+  │       └─ Assign to least-loaded active agent (or None if no agents)
+  │
+  └─ Ticket.objects.create(...) → HTTP 201 { ticket + messages: [] }
+
+--------------------------------------------------------------------------------
+2.4 Data Flow — Agent AI Reply Suggestion
+--------------------------------------------------------------------------------
+
+  AGENT → POST /api/ai/suggest/ { ticket_id }
+  │
+  ├─ Permission: IsAgent (agent or admin)
+  │
+  ├─ Ticket lookup: prefetch_related("messages__sender")
+  │
+  ├─ Ownership: agent can only suggest for their own tickets
+  │
+  ├─ Model readiness: is_model_ready() → HTTP 503 if not ready
+  │
+  ├─ RETRIEVAL: search_knowledge_base(title + description, top_k=1)
+  │       └─ Same FAISS pipeline as chat
+  │
+  ├─ CONTEXT ASSEMBLY:
+  │       ├─ context = "\n\n".join(chunk for chunk in results)
+  │       └─ prev_messages = last 5 messages as [{ sender_role, message }]
+  │
+  ├─ LLM CALL: groq_client.generate_suggested_reply(...)
+  │       ├─ Model: llama-3.1-8b-instant
+  │       ├─ Temperature: 0.5 (professional but not robotic)
+  │       ├─ max_tokens: 400
+  │       └─ Prompt: ticket + history + KB context → 2-4 sentence reply
+  │
+  └─ HTTP 200 { suggestion: "..." }
+
+
+================================================================================
+SECTION 3: RAG SYSTEM DEEP DIVE
+================================================================================
+
+RAG = Retrieval-Augmented Generation. Instead of relying on LLM training data
+(which may be outdated, incorrect, or hallucinated), RAG retrieves relevant
+text from a curated knowledge base and injects it into the LLM prompt as
+context. The LLM then generates a response grounded in that specific content.
+
+--------------------------------------------------------------------------------
+3.1 Document Ingestion Pipeline
+--------------------------------------------------------------------------------
+
+  UPLOAD: POST /api/kb/upload/ (multipart/form-data)
+  │
+  ├─ File type validation: extension must be .pdf, .txt, or .md
+  │
+  ├─ MIME magic-byte check (PDFs only):
+  │       └─ Read first 8 bytes, check for b"%PDF" prefix
+  │       └─ Rejects files renamed to .pdf but containing other content
+  │
+  ├─ File saved: media/kb_documents/<uuid4><ext>
+  │
+  ├─ KBDocument record created: { filename, original_filename, status:"processing" }
+  │
+  ├─ TEXT EXTRACTION: rag_service.extract_text(file_path)
+  │       ├─ PDF: pypdf.PdfReader → extract_text() per page → join
+  │       └─ TXT/MD: open(encoding="utf-8", errors="ignore")
+  │
+  ├─ CHUNKING: rag_service.chunk_text(text)
+  │       ├─ Parameters: chunk_size=100 words, overlap=20 words, min_words=10
+  │       ├─ Algorithm: sliding window over word list
+  │       │       words = text.split()
+  │       │       step = chunk_size - overlap = 80
+  │       │       chunks = [words[i:i+100] for i in range(0, len(words), 80)]
+  │       └─ Overlap prevents context loss at chunk boundaries
+  │
+  ├─ EMBEDDING: rag_service.embed_text(chunk)
+  │       ├─ Model: all-MiniLM-L6-v2 via fastembed (ONNX Runtime)
+  │       ├─ Output: 384-dimensional float32 numpy array
+  │       └─ fastembed.TextEmbedding.embed([text]) → list of arrays
+  │
+  ├─ INDEXING: FAISS IndexFlatL2.add(vector)
+  │       ├─ Parallel metadata list: { doc_id, title, chunk_index, chunk }
+  │       └─ faiss.write_index() + pickle.dump(metadata) → faiss_index/
+  │
+  └─ KBDocument.chunk_count = N, status = "ready"
+
+--------------------------------------------------------------------------------
+3.2 Embedding Model: all-MiniLM-L6-v2
+--------------------------------------------------------------------------------
+
+  - Architecture: 6-layer MiniLM transformer (sentence-transformers family)
+  - Output: 384-dimensional dense vectors
+  - Training: Contrastive learning on MS-MARCO, SNLI, multi-NLI datasets
+  - Semantic property: semantically similar sentences → nearby vectors in space
+  - Runtime: fastembed (ONNX Runtime) — no PyTorch dependency
+  - Cold start: ~2-3 seconds (ONNX model loaded from ~/.cache/fastembed)
+  - Inference speed: ~200 embeddings/second on CPU
+
+Why this model:
+  - Small enough for CPU inference (no GPU required)
+  - Good retrieval quality for technical support language
+  - ONNX format avoids Windows Defender scanning PyTorch DLLs
+
+--------------------------------------------------------------------------------
+3.3 FAISS Vector Index
+--------------------------------------------------------------------------------
+
+  Index type: IndexFlatL2 (exact L2 / Euclidean distance search)
+  Dimensions: 384 (matches embedding output)
+
+  Search algorithm:
+    1. Embed query → q_vec (384-dim float32)
+    2. FAISS.search(q_vec, k) → (distances[k], indices[k])
+    3. distances[i] = sum((q_vec - stored_vec[i])^2) — L2 squared distance
+    4. score = 1 / (1 + distance) → normalised to (0, 1]
+
+  Why IndexFlatL2:
+    - Exact search (no approximation errors)
+    - No training required (unlike IVF or HNSW indexes)
+    - Acceptable speed for KB sizes up to ~100K vectors
+    - Simple persistence: faiss.write_index() / faiss.read_index()
+
+  Deletion strategy:
+    - FAISS does not support in-place deletion
+    - remove_document_embeddings(doc_id):
+        1. Iterate metadata list, skip chunks belonging to deleted doc
+        2. Reconstruct remaining vectors using idx.reconstruct(i, buffer)
+        3. Build fresh IndexFlatL2 with remaining vectors
+        4. Overwrite global _index and _metadata
+        5. Save to disk
+
+  Thread safety:
+    - _model_lock: prevents double-load of embedding model
+    - _index_lock: prevents concurrent read during rebuild
+    - Double-checked locking pattern on both
+
+--------------------------------------------------------------------------------
+3.4 Chunking Strategy
+--------------------------------------------------------------------------------
+
+  chunk_size = 100 words
+  overlap = 20 words
+  min_words = 10 words
+
+  Why word-level (not character or sentence)?
+    - Consistent semantic density per chunk
+    - No sentence boundary dependency (technical docs often have irregular sentences)
+    - Simple and fast to compute
+
+  Why overlap?
+    - A 100-word window starting at word 80 shares words 80-100 with the
+      previous chunk. This ensures that key phrases spanning a boundary
+      are not split across two non-retrievable fragments.
+    - Without overlap, a query matching the boundary region may retrieve
+      half a context and produce a poor answer.
+
+  Effective retrieval at chunk_size=100:
+    - Small enough to be semantically focused (one concept per chunk)
+    - Large enough to give the LLM sufficient surrounding context
+    - ~12 chunks per 1000-word document
+
+
+================================================================================
+SECTION 4: AGENTIC AI SYSTEM
+================================================================================
+
+--------------------------------------------------------------------------------
+4.1 What is Agentic AI?
+--------------------------------------------------------------------------------
+
+A conventional chatbot responds to a single prompt with a single generated
+response. An agentic system does something fundamentally different:
+
+  1. PERCEIVES its environment (reads the ticket, its history, its context)
+  2. RETRIEVES information dynamically (FAISS search at query time)
+  3. REASONS and DECIDES (route ticket, select agent, validate transition)
+  4. ACTS toward a goal (generate grounded reply, classify accurately, assign)
+
+The agent does not rely on memorised training data alone — it retrieves,
+reasons, and responds dynamically based on the current state of the system.
+
+--------------------------------------------------------------------------------
+4.2 Agentic Behaviour in SupportAI
+--------------------------------------------------------------------------------
+
+SupportAI implements agency across four pipelines:
+
+  PIPELINE 1: Ticket Classification Agent
+  ─────────────────────────────────────────
+  Trigger: Customer submits a ticket
+  Agent behaviour:
+    - Reads ticket title + description
+    - Sends to Groq with structured prompt requesting JSON classification
+    - LLM reasons about: priority keywords, impact scope, service area
+    - Returns: { priority, category, is_critical, suggested_assignment }
+    - System applies classification to ticket record
+  Fallback: _fallback_classify() uses keyword rules if Groq fails
+
+  PIPELINE 2: Auto-Assignment Agent
+  ────────────────────────────────────
+  Trigger: Ticket creation
+  Agent behaviour:
+    - Queries User table: agents with role="agent", is_active=True
+    - Annotates each with Count("assigned_tickets") filtered to unresolved statuses
+    - Orders by unresolved_count ASC, date_joined ASC
+    - Selects the least-loaded agent → assigns ticket
+  Decision logic: minimise queue depth → balance workload across team
+  No human decision required
+
+  PIPELINE 3: Public RAG Chat Agent
+  ────────────────────────────────────
+  Trigger: User submits query to public chatbot
+  Agent behaviour:
+    - Detects greeting → bypass retrieval, return direct response
+    - Embeds query → dense vector representation of meaning
+    - Searches FAISS → retrieves semantically nearest KB chunk
+    - Checks: is there relevant content? No → "cannot help" message
+    - Constructs grounded prompt → calls Groq
+    - LLM follows instruction: answer ONLY from provided context
+    - Returns grounded answer
+  Key property: cannot hallucinate outside KB content (by design)
+
+  PIPELINE 4: Agent Reply Suggestion Agent
+  ─────────────────────────────────────────
+  Trigger: Agent clicks "AI" on ticket detail page
+  Agent behaviour:
+    - Reads ticket title, description
+    - Searches KB for relevant technical content (top_k=1)
+    - Fetches last 5 messages from conversation thread
+    - Constructs prompt: ticket + history + KB context
+    - Groq generates: 2-4 sentence professional reply
+  Context-awareness:
+    - Reply changes based on what has already been discussed (message history)
+    - Reply is grounded in KB (not invented by the model)
+    - Professional tone calibrated to the role (IT support agent)
+
+--------------------------------------------------------------------------------
+4.3 Decision-Making Pipeline (Visualised)
+--------------------------------------------------------------------------------
+
+  [TICKET SUBMITTED]
+  │
+  ├─ classify_ticket(title, description)
+  │   Agent understands:
+  │   ├─ Urgency: "production down" → critical
+  │   ├─ Domain: "cannot log in" → account / high
+  │   └─ Scope: "all users affected" → is_critical = True
+  │
+  ├─ _auto_assign_agent()
+  │   Agent decides:
+  │   ├─ Who is available? (is_active=True)
+  │   ├─ Who has fewest open tickets?
+  │   └─ → Assign to least-loaded agent
+  │
+  [AGENT REQUESTS SUGGESTION]
+  │
+  ├─ search_knowledge_base(title + description)
+  │   Agent retrieves:
+  │   ├─ Dense query embedding (semantic representation)
+  │   ├─ FAISS L2 nearest neighbour search
+  │   └─ Top KB chunk with highest semantic similarity
+  │
+  ├─ fetch last 5 messages
+  │   Agent perceives:
+  │   └─ What has already been discussed?
+  │
+  └─ generate_suggested_reply(ticket, history, context)
+      Agent generates:
+      └─ Grounded, professional, context-aware reply draft
+
+--------------------------------------------------------------------------------
+4.4 Simple Chatbot vs Agentic System — Technical Comparison
+--------------------------------------------------------------------------------
+
+  DIMENSION              SIMPLE CHATBOT           SUPPORTAI (AGENTIC)
+  ─────────────────────────────────────────────────────────────────────
+  Knowledge source       Training data only       Retrieved live from KB
+  Hallucination risk     High                     Minimised (context-bound)
+  Context window         Single turn              Last 5 messages + KB
+  Triage                 None                     Auto-classify on submit
+  Assignment             Manual                   Auto-assign (load balanced)
+  Knowledge updates      Requires retraining      Upload doc → indexed in ~5s
+  State management       None                     Forward-only state machine
+  Fallback               Fails silently           Rule-based classifier
+  Decision making        Single LLM call          Multi-step: retrieve → reason → generate
+  Grounding              No constraints            LLM instructed: KB only
+
+--------------------------------------------------------------------------------
+4.5 Why This Architecture is Considered "Agentic"
+--------------------------------------------------------------------------------
+
+Three characteristics distinguish agentic systems:
+
+  1. TOOL USE: The AI uses tools (FAISS search, Groq API) rather than
+     generating from memory alone. Each tool invocation is a decision —
+     what to search, what to include in the prompt.
+
+  2. MULTI-STEP REASONING: The pipeline is not a single prompt → response.
+     It is: understand → retrieve → assemble context → generate. Each step
+     can change the output of the next.
+
+  3. ENVIRONMENT INTERACTION: The AI reads and writes to the environment
+     (ticket records, FAISS index, conversation history) and its actions
+     have persistent consequences (ticket assignment, classification stored
+     in DB).
+
+This is the academic definition of agency as used in AI research: an agent
+that perceives, reasons, and acts in an environment toward a goal.
+
+
+================================================================================
+SECTION 5: BACKEND DEEP DIVE
+================================================================================
+
+--------------------------------------------------------------------------------
+5.1 Django Models
+--------------------------------------------------------------------------------
+
+  User (AbstractUser)
+  ├─ email (unique)
+  ├─ name (optional display name)
+  └─ role: "customer" | "agent" | "admin"
+
+  Ticket
+  ├─ title, description, category, status, priority
+  ├─ is_critical (bool — set by AI classification)
+  ├─ creator (FK → User, CASCADE)
+  ├─ assignee (FK → User, SET_NULL) — null when unassigned
+  └─ timestamps: created_at, updated_at
+
+  Message
+  ├─ ticket (FK → Ticket, CASCADE)
+  ├─ sender (FK → User, CASCADE)
+  ├─ content (TextField, max 4000 chars enforced in view)
+  └─ is_ai_suggestion (bool — set when agent uses AI suggestion)
+
+  KBDocument
+  ├─ filename (stored name, UUID-prefixed)
+  ├─ original_filename (user-visible name)
+  ├─ status: "processing" | "ready" | "error"
+  ├─ chunk_count (int — set after ingestion)
+  ├─ chunk_size (int — words per chunk used at ingest time)
+  └─ uploaded_by (FK → User, SET_NULL)
+
+--------------------------------------------------------------------------------
+5.2 API Views — Complete List
+--------------------------------------------------------------------------------
+
+  Auth:
+    SignupView             POST /api/signup/           (AllowAny, rate-limited)
+    LoginView              POST /api/login/            (AllowAny, rate-limited)
+    MeView                 GET  /api/me/               (IsAuthenticated)
+    LogoutView             POST /api/logout/           (IsAuthenticated)
+    RateLimitedTokenRefreshView
+                           POST /api/token/refresh/    (AllowAny, rate-limited)
+
+  Chat:
+    ChatView               POST /api/chat/             (AllowAny, rate-limited)
+
+  Tickets:
+    TicketListCreateView   GET/POST /api/tickets/      (IsAuthenticated)
+    TicketDetailView       GET/PATCH /api/tickets/:id/ (IsAuthenticated + IDOR check)
+    TicketMessageView      POST /api/tickets/:id/messages/ (IsAuthenticated)
+
+  AI:
+    AIClassifyView         POST /api/ai/classify/      (IsAgent)
+    AISuggestView          POST /api/ai/suggest/       (IsAgent)
+    AISearchView           POST /api/ai/search/        (IsAgent)
+
+  Knowledge Base:
+    KBDocumentListView     GET  /api/kb/               (IsAgent)
+    KBDocumentUploadView   POST /api/kb/upload/        (IsAdmin)
+    KBDocumentDeleteView   DELETE /api/kb/:id/         (IsAdmin)
+    KBStatsView            GET  /api/kb/stats/         (IsAgent)
+    KBRebuildView          POST /api/kb/rebuild/       (IsAdmin)
+
+  Admin:
+    AdminUserListView      GET  /api/admin/users/         (IsAdmin)
+    AdminUserUpdateView    PATCH /api/admin/users/:id/    (IsAdmin)
+    AdminAnalyticsView     GET  /api/admin/analytics/     (IsAdmin)
+    AdminCreateAgentView   POST /api/admin/create-agent/  (IsAdmin)
+    AdminAgentListView     GET  /api/admin/agents/        (IsAdmin)
+    AdminAgentUpdateView   PATCH /api/admin/agents/:id/   (IsAdmin)
+    AgentListView          GET  /api/agents/              (IsAgent)
+
+--------------------------------------------------------------------------------
+5.3 Serializers — Key Validation Logic
+--------------------------------------------------------------------------------
+
+  TicketUpdateSerializer.validate_status():
+    VALID_TRANSITIONS = {
+        "open":        {"in_progress", "closed"},
+        "in_progress": {"waiting", "resolved", "closed"},
+        "waiting":     {"in_progress", "resolved", "closed"},
+        "resolved":    {"open", "closed"},
+        "closed":      set(),
+    }
+    If new_status not in VALID_TRANSITIONS[current_status] → raise ValidationError
+
+  TicketUpdateSerializer.validate_assignee_id():
+    queryset = User.objects.filter(role__in=["agent","admin"], is_active=True)
+    Only active agents/admins can be assigned → inactive agents filtered out
+
+  CreateAgentSerializer.create():
+    Role is server-forced to "agent" regardless of request payload
+    → Prevents privilege escalation via agent creation endpoint
+
+--------------------------------------------------------------------------------
+5.4 Rate Limiting Implementation
+--------------------------------------------------------------------------------
+
+  Function: _rate_limited(request, scope, max_hits, window)
+  Storage:  Django LocMemCache (in-process, single-server)
+  Cache key: f"rl:{scope}:{client_ip}"
+
+  Limits:
+    Login:         5 attempts / 5 minutes per IP
+    Signup:        3 attempts / 10 minutes per IP
+    Chat:          20 requests / 1 minute per IP
+    Token refresh: 10 requests / 1 minute per IP
+
+  Response: HTTP 429 with detail message explaining the wait time
+
+  Limitation: LocMemCache is not shared across multiple Django processes.
+  Production recommendation: Replace with Redis cache backend.
+
+--------------------------------------------------------------------------------
+5.5 JWT Configuration
+--------------------------------------------------------------------------------
+
+  ACCESS_TOKEN_LIFETIME = 15 minutes
+  REFRESH_TOKEN_LIFETIME = 7 days
+  ROTATE_REFRESH_TOKENS = True     → New refresh token on every refresh call
+  BLACKLIST_AFTER_ROTATION = True  → Old refresh token blacklisted immediately
+  ALGORITHM = HS256
+  SIGNING_KEY = DJANGO_SECRET_KEY
+
+  Why 15-minute access tokens?
+    Short lifetime limits the window of exposure if a token is stolen.
+    The silent refresh interceptor in axios handles renewal transparently.
+
+  Why refresh token rotation?
+    If a refresh token is stolen and used, the legitimate user's next refresh
+    call will fail (the stolen token was rotated out). The system detects
+    the breach and forces re-login.
+
+
+================================================================================
+SECTION 6: FRONTEND FLOW
+================================================================================
+
+--------------------------------------------------------------------------------
+6.1 Routing and Access Control
+--------------------------------------------------------------------------------
+
+  App.jsx defines all routes with a PrivateRoute guard:
+
+  PrivateRoute({ roles }):
+    if (loading) → null (wait for auth state)
+    if (!user) → <Navigate to="/login" />
+    if (roles && !roles.includes(user.role)) → <Navigate to="/dashboard" />
+    return <Outlet />
+
+  Routes:
+    /              LandingPage      (public)
+    /login         LoginPage        (public)
+    /register      RegisterPage     (public)
+    /dashboard     Dashboard        (any authenticated)
+    /tickets/new   CreateTicket     (customer only)
+    /tickets/:id   TicketDetail     (any authenticated)
+    /kb            KnowledgeBase    (agent, admin)
+    /admin         AdminPanel       (admin only)
+
+--------------------------------------------------------------------------------
+6.2 Authentication Flow (useAuth hook)
+--------------------------------------------------------------------------------
+
+  Initial load:
+    1. Check localStorage for user object (optimistic restore)
+    2. Set user state immediately (no loading flash)
+    3. Background: GET /api/me/ to verify token is still valid
+    4. If /api/me/ fails → clear storage, set user=null → redirect to login
+
+  Login:
+    1. POST /api/login/ { username, password }
+    2. Store access_token, refresh_token, user in localStorage
+    3. Set user state in React context
+    4. Redirect based on role
+
+  Silent token refresh (axios interceptor):
+    1. Any 401 response triggers interceptor
+    2. If already refreshing: queue request, wait for new token
+    3. If not refreshing: POST /api/token/refresh/ { refresh }
+    4. Store new access_token (and new refresh_token if rotated)
+    5. Drain queue: replay all pending requests with new token
+    6. If refresh fails: _forceLogout() → /login
+    7. _retry guard: if replayed request also returns 401 → force logout
+
+--------------------------------------------------------------------------------
+6.3 Key Performance Optimisations in Frontend
+--------------------------------------------------------------------------------
+
+  Dashboard — Debounced Search:
+    Problem: Every keystroke triggered an API call (N requests for N characters)
+    Fix:     350ms debounce using useRef timer
+    Result:  API called only after user stops typing for 350ms
+
+  Dashboard — useCallback with correct dependencies:
+    load() depends on debouncedSearch (not search) so API calls don't fire
+    on every keystroke — only when the debounced value updates.
+
+  KnowledgeBase — Resilient data loading:
+    Promise.allSettled() for docs + stats loads
+    Stats failure does not prevent document list from rendering
+    → Better UX: partial data shown instead of full page error
+
+  AdminPanel — Annotated agent queries:
+    AdminAnalyticsView uses a single annotated queryset instead of a loop
+    with 2x count queries per agent. O(2N) → O(1) database queries.
+
+
+================================================================================
+SECTION 7: SECURITY IMPLEMENTATION
+================================================================================
+
+--------------------------------------------------------------------------------
+7.1 Authentication & Token Security
+--------------------------------------------------------------------------------
+
+  JWT access tokens (15-min lifetime):
+    - Signed with DJANGO_SECRET_KEY (HS256)
+    - Bearer token in Authorization header
+    - Not stored in cookies → no CSRF exposure
+
+  Refresh token rotation:
+    - ROTATE_REFRESH_TOKENS=True issues a new refresh token on every use
+    - BLACKLIST_AFTER_ROTATION=True invalidates the old token immediately
+    - token_blacklist app stores invalidated JTIs in the database
+    - Stolen refresh tokens are detected when the real user next refreshes
+
+  Logout:
+    - POST /api/logout/ { refresh } → token.blacklist()
+    - Old refresh token cannot be reused even if stolen from localStorage
+
+--------------------------------------------------------------------------------
+7.2 Role-Based Access Control (RBAC)
+--------------------------------------------------------------------------------
+
+  Two custom permission classes:
+
+    IsAgent:
+      return user.is_authenticated and user.role in ("agent", "admin")
+
+    IsAdmin:
+      return user.is_authenticated and user.role == "admin"
+
+  Applied at view class level:
+    permission_classes = [IsAdmin]   → All methods on the view require admin
+    permission_classes = [IsAgent]   → All methods require agent or admin
+
+  Object-level IDOR prevention:
+    TicketDetailView._get_ticket(pk, user):
+      if user.role == "customer" and ticket.creator != user → return None
+      if user.role == "agent" and ticket.assignee not in (None, user) → return None
+    Returns None → view returns 404 (not 403, to avoid enumeration)
+
+  Role escalation prevention:
+    AdminUserUpdateView: blocks role="admin" in allowed roles
+    AdminAgentUpdateView: blocks role="admin" in allowed roles
+    CreateAgentSerializer: forces role="agent" server-side regardless of payload
+
+  Self-modification prevention:
+    AdminUserUpdateView: blocks modifying own account → HTTP 403
+    AdminAgentUpdateView: blocks modifying own account → HTTP 403
+
+  Active-agent enforcement:
+    _auto_assign_agent(): is_active=True filter
+    TicketUpdateSerializer.validate_assignee_id(): is_active=True queryset
+    AgentListView: is_active=True filter
+
+--------------------------------------------------------------------------------
+7.3 Input Validation
+--------------------------------------------------------------------------------
+
+  Message length cap:
+    _MAX_MESSAGE_LENGTH = 4000 characters
+    Enforced in TicketMessageView before Message.objects.create()
+    → Prevents large payload attacks and database bloat
+
+  File upload validation:
+    1. Extension whitelist: only .pdf, .txt, .md
+    2. Magic-byte check (PDFs): read(8), startswith(b"%PDF")
+       → Rejects executables and other files renamed to .pdf
+    3. Upload size limit: DATA_UPLOAD_MAX_MEMORY_SIZE = 10 MB
+
+  Rate limiting (anti-brute-force):
+    Login: 5 attempts / 5 min → prevents password guessing
+    Signup: 3 attempts / 10 min → prevents account spam
+    Token refresh: 10 / min → prevents stolen token brute-force
+    Chat: 20 / min → prevents Groq API quota exhaustion
+
+--------------------------------------------------------------------------------
+7.4 Security Headers
+--------------------------------------------------------------------------------
+
+  Always applied (dev + production):
+    SECURE_CONTENT_TYPE_NOSNIFF = True  → X-Content-Type-Options: nosniff
+    X_FRAME_OPTIONS = "DENY"            → X-Frame-Options: DENY (anti-clickjack)
+
+  Production only (DEBUG=False):
+    SECURE_SSL_REDIRECT = True          → HTTP → HTTPS redirect
+    SECURE_HSTS_SECONDS = 31536000      → 1-year HSTS
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
+--------------------------------------------------------------------------------
+7.5 Test Suite
+--------------------------------------------------------------------------------
+
+  Backend test suite: 188 tests, 0 failures
+
+  test_models.py (40 tests):
+    - Model creation and field validation
+    - Custom __str__ methods
+    - ForeignKey cascade behaviour
+    - Role choices and defaults
+
+  test_rbac.py (80 tests):
+    - Every endpoint tested with every role combination
+    - Unauthenticated access blocked (401)
+    - Cross-role access blocked (403/404)
+    - AI pipeline timeout handling
+    - Admin analytics correctness
+
+  test_security.py (29 tests):
+    - IDOR: customer cannot access other customer's tickets
+    - Token tampering: modified JWT signature rejected
+    - Role escalation: cannot promote to admin via API
+    - Rate limiting: 6th login attempt returns 429
+    - Message length: 4001 chars returns 400
+    - File upload: .exe rejected, non-PDF bytes in .pdf rejected
+
+  test_enforcement.py (19 tests):
+    - Forward-only state machine: invalid transitions return 400
+    - Active-agent enforcement: inactive agent not assignable
+    - Agent self-assignment only: agent cannot assign to other agents
+
+  test_pipeline.py (20 tests):
+    - RAG search with mocked FAISS + embedding
+    - Groq classification with mocked LLM responses
+    - Fallback classifier when Groq unavailable
+    - Timeout handling: generates graceful fallback message
+
+
+================================================================================
+SECTION 8: WORKFLOW BREAKDOWN (STEP-BY-STEP)
+================================================================================
+
+--------------------------------------------------------------------------------
+8.1 Customer Submits a Ticket (Complete Flow)
+--------------------------------------------------------------------------------
+
+  1.  Customer visits http://localhost:5173/tickets/new
+  2.  Enters title: "VPN stops working after Windows update"
+  3.  Enters description: "Since the update pushed yesterday, VPN shows
+      'connection refused'. Cannot access internal tools. Urgent."
+  4.  Clicks "Submit Ticket"
+
+  5.  Frontend: POST /api/tickets/ { title, description }
+      Header: Authorization: Bearer <access_token>
+
+  6.  Backend (TicketListCreateView.post):
+      a. Verifies user.role == "customer"
+      b. Validates serializer (title required)
+      c. Calls classify_ticket("VPN stops...", "Since the update...")
+         → Groq LLM returns:
+           { priority: "high", category: "infrastructure", is_critical: false }
+      d. Calls _auto_assign_agent()
+         → Query: agents with unresolved_count annotation, order ASC
+         → Returns Agent A (2 unresolved) over Agent B (4 unresolved)
+      e. Ticket.objects.create(
+           creator=customer, title=..., description=...,
+           category="infrastructure", priority="high",
+           is_critical=False, assignee=Agent_A
+         )
+
+  7.  Response: HTTP 201 { ticket object with id, category, priority, assignee }
+
+  8.  Frontend redirects to /tickets/<new_id>
+
+  9.  Customer sees ticket detail with:
+      - Status: open (blue badge)
+      - Priority: HIGH (orange)
+      - Category: infrastructure
+      - Assigned to: Agent A
+
+--------------------------------------------------------------------------------
+8.2 Agent Handles the Ticket (Complete Flow)
+--------------------------------------------------------------------------------
+
+  1.  Agent A logs in → dashboard shows VPN ticket in queue
+  2.  Agent clicks the ticket → /tickets/<id>
+  3.  Reads description: VPN connection refused after Windows update
+
+  4.  Agent clicks amber "AI" button
+
+  5.  Frontend: POST /api/ai/suggest/ { ticket_id: <id> }
+
+  6.  Backend (AISuggestView.post):
+      a. Verifies agent.role == "agent" and ticket.assignee == agent
+      b. search_knowledge_base("VPN stops working after Windows update...", top_k=1)
+         → embed query → FAISS search → returns chunk from "VPN Troubleshooting Guide.pdf"
+         Chunk: "To resolve VPN connection issues after a Windows update: 1. Open
+                 Network Adapter Settings. 2. Disable and re-enable the VPN adapter..."
+      c. Fetch last 5 messages: [] (no messages yet)
+      d. generate_suggested_reply(title, description, context, [])
+         → Groq generates:
+           "Thank you for reaching out. This is a known issue following recent
+            Windows updates that affects VPN adapters. Please try disabling and
+            re-enabling your VPN adapter in Network Settings. If the issue
+            persists, restarting the VPN service via Task Manager usually resolves
+            it. Let me know if you need step-by-step instructions."
+
+  7.  Response: HTTP 200 { suggestion: "Thank you for reaching out..." }
+  8.  Suggestion displayed above message input
+  9.  Agent clicks "Use →" → text appears in input box
+  10. Agent edits: adds customer's name, removes generic opening
+  11. Agent clicks Send
+
+  12. Frontend: POST /api/tickets/<id>/messages/ { content: "..." }
+  13. Message saved, ticket.updated_at bumped
+
+  14. Agent updates status: open → in_progress (PATCH /api/tickets/<id>/)
+      TicketUpdateSerializer validates: "open" → "in_progress" is VALID
+
+  15. Customer sees reply and status change in ticket detail
+
+--------------------------------------------------------------------------------
+8.3 Admin Reviews Analytics (Complete Flow)
+--------------------------------------------------------------------------------
+
+  1.  Admin visits /admin → Overview tab (default)
+  2.  Frontend: GET /api/admin/analytics/
+
+  3.  Backend (AdminAnalyticsView.get):
+      a. Total tickets: Ticket.objects.all().count()
+      b. by_status: tickets.values("status").annotate(count=Count("id"))
+      c. by_priority: tickets.values("priority").annotate(count=Count("id"))
+      d. by_category: tickets.values("category").annotate(count=Count("id"))
+      e. Agent stats (single annotated queryset):
+         User.objects.filter(role="agent").annotate(
+             total_assigned = Count("assigned_tickets"),
+             resolved = Count("assigned_tickets",
+                              filter=Q(assigned_tickets__status="resolved"))
+         ).order_by("date_joined")
+      f. Computes resolution_rate = resolved / total_assigned * 100
+
+  4.  Response: {
+        total_tickets: 47,
+        open_tickets: 12,
+        resolved_tickets: 29,
+        critical_tickets: 3,
+        by_status: [...],
+        by_priority: [...],
+        by_category: [...],
+        agent_stats: [
+          { name: "Agent A", total_assigned: 23, resolved: 18, resolution_rate: 78.3 },
+          { name: "Agent B", total_assigned: 24, resolved: 11, resolution_rate: 45.8 },
+        ],
+        total_users: 15
+      }
+
+  5.  Frontend renders:
+      - KPI cards (total, open, resolved, critical)
+      - Bar chart: by status
+      - Pie chart: by priority
+      - Agent performance table
+
+
+================================================================================
+SECTION 9: TECHNICAL CHALLENGES & SOLUTIONS
+================================================================================
+
+--------------------------------------------------------------------------------
+Challenge 1: 20+ Minute Startup Delay (Critical Performance Issue)
+--------------------------------------------------------------------------------
+
+  Problem:
+    Original implementation used sentence-transformers (PyTorch backend).
+    On Windows + Python 3.13, importing torch triggered Windows Defender
+    scanning torch_cpu.dll (253 MB ONNX-format PyTorch CPU binary).
+    This scan took 20–26 minutes on the first import.
+
+    Symptoms:
+    - Server started but first API request hung for 20+ minutes
+    - Test suite timed out
+    - Unusable in development and impossible in production
+
+  Approaches explored:
+
+    Approach A: Windows Defender exclusion
+      - Add the venv path to Defender's exclusion list
+      - Works locally but not reproducible, not portable, not acceptable
+        for a shared or production environment
+
+    Approach B: Async pre-warming with ThreadPoolExecutor
+      - Load the model in a background thread on server start
+      - First requests that arrive before the model is ready return 503
+      - This hides the delay from the user but does not eliminate it
+      - Still 20+ minutes of unusable server time
+
+    Approach C: Replace PyTorch with ONNX Runtime
+      - fastembed 0.8.0 uses ONNX Runtime instead of PyTorch
+      - Same all-MiniLM-L6-v2 model, identical 384-dim output
+      - ONNX Runtime binary is ~15 MB vs PyTorch's 253 MB torch_cpu.dll
+      - Not scanned by Defender (no known signature match)
+      - Cold start: 2.36 seconds
+      - CHOSEN SOLUTION
+
+  Code change:
+    Before: from sentence_transformers import SentenceTransformer
+            model = SentenceTransformer("all-MiniLM-L6-v2")
+
+    After:  from fastembed import TextEmbedding
+            model = TextEmbedding("sentence-transformers/all-MiniLM-L6-v2")
+
+  Impact: 20+ minutes → 2.36 seconds. 500x improvement.
+
+--------------------------------------------------------------------------------
+Challenge 2: N+1 Query Problem in Analytics
+--------------------------------------------------------------------------------
+
+  Problem:
+    AdminAnalyticsView iterated agents with a for loop:
+      for agent in agents:
+          total = Ticket.objects.filter(assignee=agent).count()
+          resolved = assigned.filter(status="resolved").count()
+
+    With N agents, this produces 2N database queries.
+    With 10 agents: 20 queries. With 50: 100 queries. Degrades linearly.
+
+  Fix: Single annotated queryset
+    agents = User.objects.filter(role="agent").annotate(
+        total_assigned=Count("assigned_tickets"),
+        resolved=Count("assigned_tickets",
+                       filter=Q(assigned_tickets__status="resolved"))
+    ).order_by("date_joined")
+
+  Impact: O(2N) → O(1) queries regardless of agent count.
+
+--------------------------------------------------------------------------------
+Challenge 3: Stale Test Patching Removed Code
+--------------------------------------------------------------------------------
+
+  Problem:
+    test_rbac.py contained:
+      @patch("concurrent.futures.Future.result", side_effect=TimeoutError)
+      def test_pipeline_timeout_returns_504_with_graceful_message(...)
+
+    The AISuggestView had been rewritten to be synchronous (no ThreadPoolExecutor).
+    Future.result was never called. The mock had zero effect.
+    The test always received HTTP 200 but asserted HTTP 504 → permanent failure.
+
+  Fix:
+    Replaced mock target with the actual function that can fail:
+      @patch("groq_client.generate_suggested_reply",
+             side_effect=TimeoutError("Groq request timed out"))
+
+    Updated assertion:
+      assert resp.status_code == 500  (not 504)
+      assert "manually" in resp.data["suggestion"].lower()
+
+  Impact: 187/188 → 188/188 tests passing.
+
+--------------------------------------------------------------------------------
+Challenge 4: Token Refresh Infinite Loop
+--------------------------------------------------------------------------------
+
+  Problem:
+    Axios interceptor refreshes on 401 and replays the request.
+    If the replayed request also returns 401, the interceptor triggers
+    another refresh. This can loop indefinitely, generating hundreds of
+    refresh calls per session.
+
+  Root cause: No guard to detect that this request had already been retried.
+
+  Fix: Added _retry flag
+    if (original._retry) {
+        _forceLogout();
+        return Promise.reject(err);
+    }
+    original._retry = true;
+
+  Impact: Eliminates infinite loop; max 1 refresh attempt per failed request.
+
+--------------------------------------------------------------------------------
+Challenge 5: Dashboard Search API Spam
+--------------------------------------------------------------------------------
+
+  Problem:
+    Search input's onChange called setSearch() which was a dependency of
+    the useCallback for load(). Every keystroke recreated load and triggered
+    useEffect → API call. Typing "VPN issue" = 9 API requests.
+
+  Fix: Debounced search with split state
+    const [search, setSearch] = useState("");         // display state
+    const [debouncedSearch, setDebouncedSearch] = useState(""); // API trigger
+    const debounceTimer = useRef(null);
+
+    function handleSearchChange(e) {
+        const val = e.target.value;
+        setSearch(val);
+        clearTimeout(debounceTimer.current);
+        debounceTimer.current = setTimeout(() => setDebouncedSearch(val), 350);
+    }
+
+  Impact: 9 API calls → 1 API call for "VPN issue" (fires 350ms after stop).
+
+
+================================================================================
+SECTION 10: TECHNICAL VIVA Q&A
+================================================================================
+
+Q1: What is RAG and why is it used here?
+
+  RAG (Retrieval-Augmented Generation) is a technique where relevant
+  documents are retrieved from a knowledge base at query time and injected
+  into the LLM prompt as context. Instead of relying on potentially
+  outdated or hallucinated training data, the model answers strictly from
+  retrieved content.
+
+  In SupportAI: User query → FAISS search → KB chunks → Groq prompt →
+  grounded answer. This ensures answers are accurate, up-to-date (upload
+  a new doc), and auditable (we know which chunk the answer came from).
+
+Q2: How is Agentic AI implemented in this system?
+
+  SupportAI implements agency through four pipelines: (1) ticket
+  classification agent that understands semantic intent and categorises
+  automatically, (2) auto-assignment agent that balances workload across
+  agents using annotated queries, (3) RAG chat agent that retrieves context
+  and generates grounded responses, (4) reply suggestion agent that reads
+  conversation history and KB content to produce contextual replies.
+
+  Together these form a system that perceives (reads tickets, history),
+  retrieves (FAISS search), decides (classification, assignment, routing),
+  and acts (generates reply, assigns ticket) — the four pillars of agency.
+
+Q3: Why JWT and not session-based authentication?
+
+  Session-based auth requires server-side state (session store), making
+  horizontal scaling harder. JWTs are stateless — the token carries all
+  claims (user_id, role), and any server instance can verify it with the
+  shared secret key. For a REST API consumed by a SPA, JWT is the standard.
+
+  We also have token rotation and blacklisting via djangorestframework-
+  simplejwt's token_blacklist app, which gives us revocation capability
+  (for logout and theft detection) that pure stateless JWT lacks.
+
+Q4: How is RBAC enforced?
+
+  Two DRF permission classes: IsAgent (role in "agent","admin") and
+  IsAdmin (role == "admin"). Applied at the view class level:
+    permission_classes = [IsAdmin]
+
+  Object-level access is checked in _get_ticket(): customers only see their
+  own tickets, agents only see tickets assigned to them. This prevents IDOR
+  (Insecure Direct Object Reference) — knowing a ticket ID gives no access
+  without ownership.
+
+Q5: How is security ensured?
+
+  Multiple layers: JWT with 15-min access tokens + rotation, RBAC at every
+  endpoint, IDOR checks in object retrieval, IP-based rate limiting (login,
+  signup, chat, refresh), message length cap (4000 chars), MIME magic-byte
+  validation on uploads, file type whitelist, security headers (DENY,
+  nosniff), production HSTS + HTTPS + secure cookies, role escalation
+  prevention at every admin endpoint, self-modification guard for admins.
+
+Q6: Why was the PyTorch → fastembed change necessary and how was it fixed?
+
+  See Section 9, Challenge 1. Windows Defender scanned torch_cpu.dll (253MB)
+  on every Python process start, causing 20–26 minute delays. fastembed uses
+  ONNX Runtime instead of PyTorch — smaller binary (~15MB), not triggered by
+  Defender, identical model output. Cold start went from 20+ minutes to 2.36s.
+
+Q7: Why SQLite instead of PostgreSQL?
+
+  SQLite is the development database — zero configuration, file-based, no
+  server to run. Django's ORM abstracts the database layer, so migration to
+  PostgreSQL is a single settings change (DATABASES in config/settings.py).
+  SQLite cannot handle concurrent writes at scale — PostgreSQL is required
+  for multi-worker production deployments.
+
+Q8: How does the ticket state machine prevent invalid transitions?
+
+  TicketUpdateSerializer.validate_status() defines a VALID_TRANSITIONS dict
+  mapping each status to its allowed next states. On PATCH /api/tickets/:id/,
+  if new_status not in VALID_TRANSITIONS[current_status], the serializer
+  raises ValidationError → HTTP 400. The frontend mirrors this by disabling
+  invalid options in the dropdown.
+
+Q9: How does auto-assignment work?
+
+  _auto_assign_agent() queries all active agents (is_active=True) and
+  annotates each with an unresolved_count: the number of their assigned
+  tickets with status in {"open","in_progress","waiting"}. The query orders
+  by unresolved_count ASC, date_joined ASC (seniority as tie-break). The
+  first result is the least-loaded agent and is assigned the new ticket.
+
+Q10: What are the biggest limitations of the current system?
+
+  (a) Single-process rate limiting: LocMemCache is not shared across
+      multiple Gunicorn workers. Redis needed for multi-worker deployments.
+  (b) Synchronous document ingestion: upload blocks until FAISS indexing
+      completes. Celery + background workers needed for large documents.
+  (c) No real-time updates: customers must refresh to see new messages.
+      Django Channels + WebSocket would solve this.
+  (d) FAISS IndexFlatL2 is exact-search: acceptable up to ~100K vectors,
+      but slower than approximate indexes (IVF, HNSW) at larger scale.
+  (e) SQLite for development only: not suitable for concurrent writes in
+      production.
+
+
+================================================================================
+SECTION 11: FUTURE IMPROVEMENTS
+================================================================================
+
+AI Improvements:
+  - Streaming responses via Groq streaming API (token-by-token chat output)
+  - Re-ranking layer: cross-encoder model to re-rank top-k retrieved chunks
+  - Agent feedback loop: rate AI suggestions → filter low-quality KB chunks
+  - Multi-modal KB: support image extraction from PDFs (e.g. screenshots)
+  - Automatic FAQ generation from uploaded documents
+
+Security Improvements:
+  - Audit log: append-only record of all role changes, KB operations
+  - 2FA for admin accounts (TOTP via django-otp)
+  - OAuth2 / SSO: Google, Microsoft Entra for enterprise customers
+  - API key management: machine-to-machine auth without user credentials
+  - Secrets manager: AWS Secrets Manager or Vault instead of .env files
+
+Performance Optimisations:
+  - Redis cache: shared rate limit counters + session cache across workers
+  - Celery: async document ingestion, async AI classification
+  - Connection pooling: pgBouncer for PostgreSQL connections
+  - CDN: serve frontend static assets from CloudFront / Cloudflare
+  - FAISS HNSW index: approximate but ~10x faster at large scale
+
+Scalability:
+  - Docker + docker-compose for reproducible multi-container deployment
+  - Kubernetes: horizontal pod autoscaling for Django workers
+  - Managed vector database (Pinecone, Qdrant) replacing file-based FAISS
+  - Database read replicas for analytics queries
+  - Message queue (RabbitMQ / SQS) for async AI tasks
+
+UX Features:
+  - Real-time notifications via WebSocket (new messages, status changes)
+  - Email notifications on ticket assignment and status change
+  - SLA tracking: time-to-first-response, time-to-resolution KPIs
+  - Customer satisfaction surveys (CSAT) after ticket resolution
+  - Agent mobile app for on-the-go ticket management
+
+
+================================================================================
+END OF REPORT
+================================================================================

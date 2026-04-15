@@ -1,0 +1,17 @@
+django
+djangorestframework
+djangorestframework-simplejwt
+django-cors-headers
+python-dotenv
+faiss-cpu
+groq
+pypdf
+fastembed
+numpy
+Pillow
+# Dev / lint
+pytest
+black
+isort
+flake8
+mypy
